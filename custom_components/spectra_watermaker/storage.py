@@ -162,9 +162,15 @@ class SpectraStorage:
         self._data["charcoal_hours"] = value
 
     def reset_charcoal(self) -> None:
-        """Reset charcoal filter tracking to now."""
+        """Reset charcoal filter tracking to now.
+
+        Clears the flush baselines so the first flush on the new filter
+        captures fresh ones (and any change in flush voltage is picked up).
+        """
         self.charcoal_last_changed = datetime.now(timezone.utc).isoformat()
         self.charcoal_hours = 0.0
+        self.charcoal_baseline_flush_flow = None
+        self.charcoal_baseline_flush_tds = None
 
     # Raw water strainer
     @property

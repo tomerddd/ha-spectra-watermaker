@@ -19,6 +19,7 @@ Tested with the **Spectra Newport 1000**. Should work with other Spectra models 
 - **Elapsed & remaining time** — for timed runs
 - **Live run liters** — real-time liters produced during the current run. Integrated over the real time between flow samples (0.9.22). Earlier versions assumed one sample per second and undercounted by ~28%; run-history records from before 0.9.22 are scaled up when estimating fill rates, but stored totals were not rewritten.
 - **Product flow correction** (option, 0.9.23) — multiplier on the product flow the unit reports, for units whose flow sensor calibration (pulses/L) is off and can't be changed from the dealer menu. Applies to flow, liters and fill-rate estimates; run records remember the factor they were made with, and the charcoal flush-flow baseline is rescaled when it changes
+- **Charcoal filter reset** (0.9.24) — pressing *Reset charcoal filter* also clears the flush-flow and flush-TDS baselines, so the first flush on the new filter becomes the new 100% reference. Before 0.9.24 the original baseline was kept forever, so health % drifted after flush-voltage changes.
 
 ### Control
 - **Start / Stop** — fill tank, autofill (liters or hours), and stop via HA services or dashboard buttons

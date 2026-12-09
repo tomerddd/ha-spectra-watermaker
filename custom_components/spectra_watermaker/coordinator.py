@@ -897,6 +897,7 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_reset_charcoal(self) -> None:
         """Reset charcoal filter tracking and capture baseline flush values."""
         self._storage.reset_charcoal()
+        self._last_charcoal_health = None
         # Baselines captured at next flush completion via _on_flush_complete
         await self._storage.async_save()
         self.async_set_updated_data({})
