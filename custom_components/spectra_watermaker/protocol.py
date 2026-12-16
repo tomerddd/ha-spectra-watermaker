@@ -125,9 +125,10 @@ class SpectraProtocol:
 
         # Step 1: Dismiss screensaver/prompt if on page 10
         if page == "10":
+            # Screensaver, POWER INTERRUPT or the start-up countdown; the
+            # prompt loop presses OK repeatedly and waits out the countdown.
             _LOGGER.debug("Dismissing screensaver/prompt on page 10")
-            await self._client.send_command("10", "BUTTON0")
-            if not await self._wait_for_page({"4", "37", "39", "40", "48", "49"}):
+            if not await self.dismiss_prompts():
                 _LOGGER.warning("Failed to dismiss screensaver, stuck on page %s", self._current_ui.page)
                 return False
 

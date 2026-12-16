@@ -186,6 +186,7 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Auto power-off
         self._auto_off_timer: asyncio.TimerHandle | None = None
+        self._power_interrupt_active = False
         self._integration_powered_on: bool = False
 
         # Tank full debounce
@@ -245,6 +246,17 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def ui_state(self) -> SpectraUIState:
         """Latest UI state from port 9000."""
         return self._ui_state
+
+    @property
+    def ui_message(self) -> str | None:
+        """Text on the device screen (label0: label1), e.g. 'POWER INTERRUPT'."""
+        ui = self._ui_state
+        parts = [
+            (getattr(ui, f"label{i}", "") or "").replace("<br/>", " ").strip()
+            for i in (0, 1)
+        ]
+        text = ": ".join(p for p in parts if p)
+        return text or None
 
     @property
     def is_connected(self) -> bool:
@@ -997,6 +1009,15 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if old_ui.toggle_tank != ui_state.toggle_tank:
             self._handle_toggle_change(old_ui.toggle_tank, ui_state.toggle_tank)
 
+        # POWER INTERRUPT (page 10): the controller lost power. Close out any
+        # run that was in progress and press OK so the unit is back at idle.
+        is_power_interrupt = (
+            ui_state.page == "10" and "power interrupt" in ui_state.label0.lower()
+        )
+        if is_power_interrupt and not self._power_interrupt_active:
+            self._handle_power_interrupt()
+        self._power_interrupt_active = is_power_interrupt
+
         # Detect mid-run prompts
         if self._state == WatermakerState.RUNNING and ui_state.page in PAGES_PROMPT:
             self._handle_mid_run_prompt(ui_state)
@@ -1260,6 +1281,43 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._dismiss_mid_run_prompt(page),
             name="spectra_dismiss_mid_run",
         )
+
+    def _handle_power_interrupt(self) -> None:
+        """Handle the POWER INTERRUPT screen (controller lost power).
+
+        A cold boot from the outlet also shows it, so only a run that was in
+        progress is reported. The run is not restarted automatically: repeated
+        interrupts point at the supply, and restarting into one is pointless.
+        """
+        was_running = self._run_start_time is not None or self._state in (
+            WatermakerState.RUNNING,
+            WatermakerState.STARTING,
+        )
+        _LOGGER.warning(
+            "POWER INTERRUPT on device (state %s, run active: %s)",
+            self._state,
+            was_running,
+        )
+        if was_running:
+            elapsed = (
+                round((datetime.now(timezone.utc) - self._run_start_time).total_seconds() / 60, 1)
+                if self._run_start_time
+                else 0.0
+            )
+            liters = round(self._run_liters, 1)
+            self._stop_reason = StopReason.POWER_LOSS
+            self._end_run_tracking()
+            self._fire_event(
+                "power_interrupt",
+                previous_state=str(self._state),
+                elapsed_minutes=elapsed,
+                liters=liters,
+            )
+        if not self._protocol.command_in_progress:
+            self.hass.async_create_task(
+                self._protocol.dismiss_prompts(),
+                name="spectra_dismiss_power_interrupt",
+            )
 
     async def _dismiss_mid_run_prompt(self, page: str) -> None:
         """Dismiss a non-fatal prompt during a run."""
@@ -1614,7 +1672,8 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         # Fire run_completed event (only for non-error stops)
-        if self._stop_reason != StopReason.ERROR:
+        # (power_loss gets its own power_interrupt event instead)
+        if self._stop_reason not in (StopReason.ERROR, StopReason.POWER_LOSS):
             self._fire_event(
                 "run_completed",
                 duration_minutes=round(duration_minutes, 1),

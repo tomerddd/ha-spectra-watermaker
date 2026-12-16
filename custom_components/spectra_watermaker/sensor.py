@@ -1,6 +1,7 @@
 """Sensor platform for Spectra Watermaker Assistant."""
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -72,6 +73,8 @@ SENSOR_DESCRIPTIONS: tuple[SpectraSensorDescription, ...] = (
             ),
             "fill_target": c.active_fill_target,
             "fill_level": c.fill_level,
+            "ui_page": c.ui_state.page or None,
+            "ui_message": c.ui_message,
         },
     ),
     # ── Real-time sensors (port 9001) ──
@@ -524,7 +527,12 @@ class SpectraSensor(SensorEntity):
     def native_value(self) -> Any:
         """Return the sensor value."""
         desc: SpectraSensorDescription = self.entity_description  # type: ignore[assignment]
-        return desc.value_fn(self._coordinator)
+        value = desc.value_fn(self._coordinator)
+        # A dropped data socket can leave NaN in a reading; HA rejects
+        # non-finite numbers, so report unknown instead.
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
