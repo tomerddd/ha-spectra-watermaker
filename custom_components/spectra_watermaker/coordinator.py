@@ -7,13 +7,16 @@ import math
 import re
 import dataclasses
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .client import SpectraClient
@@ -78,6 +81,8 @@ _PPM_POST_TOGGLE_DELAY = 30.0
 
 # How long with both WS down before going to error state
 _BOTH_DOWN_TIMEOUT = 30.0
+# While OFF, check this often whether the unit is powered by something else
+_OFF_PROBE_INTERVAL = timedelta(seconds=60)
 
 
 
@@ -194,6 +199,7 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._tanks_over_full: set[str] = set()
         self._tank_unsub: list[CALLBACK_TYPE] = []
         self._power_unsub: CALLBACK_TYPE | None = None
+        self._probe_unsub: CALLBACK_TYPE | None = None
 
         # Event / anomaly monitoring
         self._model_profile: dict | None = None
@@ -702,6 +708,12 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # physical power state (auto-off, external turn-off, startup timing).
         self._subscribe_power_switch()
 
+        # Catch the unit being powered outside the integration (outlet bypassed,
+        # turned on by hand, plug unavailable) while we think it is OFF.
+        self._probe_unsub = async_track_time_interval(
+            self.hass, self._async_probe_when_off, _OFF_PROBE_INTERVAL
+        )
+
         self.async_set_updated_data({})
 
     async def async_stop(self) -> None:
@@ -718,6 +730,10 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._power_unsub:
             self._power_unsub()
             self._power_unsub = None
+
+        if self._probe_unsub:
+            self._probe_unsub()
+            self._probe_unsub = None
 
         await self._client.disconnect()
         await self._storage.async_save()
@@ -758,7 +774,12 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # fires regardless of what the in-memory state claims.
         if self._power_switch:
             power_state = self.hass.states.get(self._power_switch)
-            if (not power_state or power_state.state != "on") and self._state != WatermakerState.OFF:
+            outlet_off = power_state is not None and power_state.state == "off"
+            outlet_unknown = power_state is None or power_state.state != "on"
+            # An unavailable plug proves nothing; trust a live connection then.
+            if self._state != WatermakerState.OFF and (
+                outlet_off or (outlet_unknown and not self._client.connected)
+            ):
                 _LOGGER.info(
                     "Outlet is %s but state was %s — resetting to OFF before start",
                     power_state.state if power_state else "unavailable",
@@ -801,10 +822,17 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Power on if needed
         if self._power_switch and self._state == WatermakerState.OFF:
             self._integration_powered_on = True
-            _LOGGER.info("Powering on watermaker outlet")
-            await self.hass.services.async_call(
-                "switch", "turn_on", {"entity_id": self._power_switch}
-            )
+            outlet = self.hass.states.get(self._power_switch)
+            if outlet is not None and outlet.state in ("on", "off"):
+                _LOGGER.info("Powering on watermaker outlet")
+                await self.hass.services.async_call(
+                    "switch", "turn_on", {"entity_id": self._power_switch}
+                )
+            else:
+                _LOGGER.warning(
+                    "Outlet %s is %s — trying to reach the unit directly",
+                    self._power_switch, outlet.state if outlet else "missing",
+                )
             self._state = WatermakerState.BOOTING
             self.async_set_updated_data({})
 
@@ -2200,6 +2228,35 @@ class SpectraCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # ──────────────────────────────────────────────
     # Both-down detection
     # ──────────────────────────────────────────────
+
+    async def _async_probe_when_off(self, _now: datetime | None = None) -> None:
+        """While OFF and disconnected, reconnect if the unit turns out to be powered.
+
+        The outlet-off handler disconnects and only reconnects when the outlet
+        turns on again. If the unit is powered some other way (plug bypassed,
+        started at the panel) the integration would otherwise stay blind and
+        show OFF through a whole run. Once reconnected, the normal data/UI
+        handlers pick up the real state, including an externally started run.
+        """
+        if (
+            self._state != WatermakerState.OFF
+            or self._client.connected
+            or self._protocol.command_in_progress
+        ):
+            return
+        if not await self._client.probe():
+            return
+        if self._state != WatermakerState.OFF or self._client.connected:
+            return
+        outlet = self.hass.states.get(self._power_switch) if self._power_switch else None
+        _LOGGER.info(
+            "Watermaker answers while state is OFF (outlet %s) — powered externally, reconnecting",
+            outlet.state if outlet else "not configured",
+        )
+        self._state = WatermakerState.BOOTING
+        self._integration_powered_on = False
+        self.async_set_updated_data({})
+        await self._client.reconnect()
 
     def _check_both_down(self) -> None:
         """Check if both WebSockets are down and transition to error."""

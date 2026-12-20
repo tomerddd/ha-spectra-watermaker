@@ -178,6 +178,25 @@ class SpectraClient:
             name="spectra_heartbeat",
         )
 
+    async def probe(self, timeout: float = 3.0) -> bool:
+        """Return True if the device accepts a TCP connection on the data port.
+
+        A bare TCP open/close, so it never takes the single UI client slot.
+        Used while the integration believes the unit is unpowered.
+        """
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(self._host, self._data_port), timeout
+            )
+        except (OSError, asyncio.TimeoutError):
+            return False
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
     async def reconnect(self) -> None:
         """Disconnect and reconnect fresh (resets backoff)."""
         await self.disconnect()
@@ -343,13 +362,15 @@ class SpectraClient:
                         "No data from port 9001 for %.1fs — forcing reconnect", elapsed
                     )
                     self._set_data_connected(False)
-                    # Close the stale connection to trigger reconnect
-                    ws = self._ws_data
-                    if ws:
-                        try:
-                            await ws.close()
-                        except Exception:  # noqa: BLE001
-                            pass
+                    # Close the stale connection to trigger reconnect. Close the
+                    # UI socket too: a controller reboot leaves it half-open and
+                    # silent, so it would keep showing the pre-reboot screen.
+                    for ws in (self._ws_data, self._ws_ui):
+                        if ws:
+                            try:
+                                await ws.close()
+                            except Exception:  # noqa: BLE001
+                                pass
 
     def _set_data_connected(self, connected: bool) -> None:
         """Update data connection state and notify."""
